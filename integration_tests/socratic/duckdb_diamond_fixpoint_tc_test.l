@@ -25,8 +25,8 @@ Edge(7, 8);
 Edge(8, 9);
 Edge(9, 10);
 
-TC(x, y) :- Edge(x, y);
-TC(x, y) :- TC(x, z), Edge(z, y);
+TC(x, y) distinct :- Edge(x, y);
+TC(x, y) distinct :- TC(x, z), Edge(z, y);
 
 @Recursive(TC, -1, mode: "socratic");
 

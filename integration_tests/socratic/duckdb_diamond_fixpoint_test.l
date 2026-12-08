@@ -15,8 +15,8 @@
 
 @Engine("duckdb");
 
-N(0);
-N(n + 1) :- N(n), n < 10;
+N(0) distinct;
+N(n + 1) distinct :- N(n), n < 10;
 
 @Recursive(N, -1, mode: "socratic");
 

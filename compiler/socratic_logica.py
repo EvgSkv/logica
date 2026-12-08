@@ -42,11 +42,13 @@ if '.' not in __package__:
   from compiler import neural_logica
   from compiler import rule_translate
   from common import color
+  from socrates import socratic_run
   from type_inference.research import reference_algebra
 else:
   from ..compiler import neural_logica
   from ..compiler import rule_translate
   from ..common import color
+  from ..socrates import socratic_run
   from ..type_inference.research import reference_algebra
 
 
@@ -132,63 +134,11 @@ def Error(message, context):
 
 
 # ============================ Build & load ==============================
+# The engine is built and run by socrates/socratic_run.py, which a saved
+# plan (logica.py compile / exec) uses without the compiler.
 
-def _RepoRoot():
-  return os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
-
-
-def _CacheDir():
-  root = os.environ.get('XDG_CACHE_HOME')
-  root = (os.path.join(os.path.abspath(os.path.expanduser(root)), 'logica')
-          if root else os.path.join(os.path.expanduser('~'), '.cache', 'logica'))
-  digest = hashlib.sha256(_RepoRoot().encode('utf-8')).hexdigest()[:12]
-  return os.path.join(root, 'socrates', digest)
-
-
-def _OpenMpFlags():
-  """Compiler flags for OpenMP where available (Homebrew libomp on macOS)."""
-  for prefix in ['/opt/homebrew/opt/libomp', '/usr/local/opt/libomp']:
-    if os.path.isfile(os.path.join(prefix, 'include', 'omp.h')):
-      return (['-Xpreprocessor', '-fopenmp', '-I' + os.path.join(prefix, 'include')],
-              ['-L' + os.path.join(prefix, 'lib'), '-lomp'])
-  if os.uname().sysname == 'Linux':
-    return ['-fopenmp'], ['-fopenmp']
-  return [], []
-
-
-_LIB = None
-
-
-def LoadLibrary():
-  """Builds the socrates executable on first use (or when the source is
-  newer). The engine runs as a separate process: an error (or a crash)
-  of the engine is an exception here, not the end of the notebook
-  kernel."""
-  global _LIB
-  if _LIB is not None:
-    return _LIB
-  src = os.path.join(_RepoRoot(), 'socrates', 'socrates.cpp')
-  header = os.path.join(_RepoRoot(), 'socrates', 'functions.h')
-  cache = _CacheDir()
-  try:
-    os.makedirs(cache, exist_ok=True)
-  except OSError:
-    cache = os.path.join(tempfile.gettempdir(), 'logica_socrates')
-    os.makedirs(cache, exist_ok=True)
-  so = os.path.join(cache, 'socrates')
-  if (not os.path.isfile(so) or
-      os.path.getmtime(so) < max(os.path.getmtime(src),
-                                 os.path.getmtime(header))):
-    cflags, ldflags = _OpenMpFlags()
-    tmp = so + '.tmp.%d' % os.getpid()
-    cmd = (['c++', '-O3', '-std=c++17'] + cflags + ['-o', tmp, src] + ldflags)
-    try:
-      subprocess.check_call(cmd)
-    except subprocess.CalledProcessError as e:
-      raise RuntimeError('Failed to build Socrates engine: %s' % e)
-    os.replace(tmp, so)
-  _LIB = so
-  return so
+_RepoRoot = socratic_run.RepoRoot
+LoadLibrary = socratic_run.LoadLibrary
 
 
 # ============================= Compilation ==============================
@@ -353,8 +303,11 @@ class SocraticPlan(object):
     if not rules:
       Error('Recursive predicate %s has no rules.' % color.Warn(member.name),
             member.name)
+    plain = []  # rules without distinct or an aggregate: multisets
     for rule in rules:
       rs = self.Structure(rule)
+      if not rs.distinct_denoted:
+        plain.append(rs)
       # Aggregated fields and the aggregated value are value columns;
       # the other fields are keys.
       keys = []
@@ -405,6 +358,14 @@ class SocraticPlan(object):
           self.rules.append(self.CompileRule(member, inner))
       else:
         self.rules.append(self.CompileRule(member, rs, aggregated=value))
+    # A plain predicate is a multiset in Logica: `N(x) :- N(x)` doubles its
+    # rows every iteration, and Sum{1 :- N()} counts them. Socrates keeps
+    # sets, so a recursive predicate must say so with distinct, or
+    # aggregate.
+    if plain and not member.field_aggs and not member.functional:
+      Error('Socrates only supports distinct denoted rules. Predicate %s '
+            'is not distinct denoted.' % color.Warn(member.name),
+            plain[0].full_rule_text or member.name)
 
   def RelationName(self, table):
     """Portals of members are the state relations; everything else is
@@ -528,7 +489,8 @@ class SocraticPlan(object):
           return {'op': 'MakeArray',
                   'args': [Expr(e) for e in literal['the_list']['element']]}
         if 'the_bool' in literal:
-          return {'const': 1 if literal['the_bool']['value'] else 0}
+          true = literal['the_bool']['the_bool'] == 'true'
+          return {'const': 1 if true else 0}
         if 'the_string' in literal:
           # Encoded through the string dictionary at run time.
           value = literal['the_string']['the_string']
@@ -786,109 +748,8 @@ class SocraticPlan(object):
                                      'SELECT * FROM %s LIMIT 0' % table)
     return header
 
-  def Run(self, sql_runner, progress=None):
-    import time
-    if self.abstract:
-      Error('Socratic recursion of %s reads %s, which is not defined.' % (
-          self.name, color.Warn(self.abstract)), self.name)
-    verbose = os.environ.get('SOCRATES_VERBOSE', '').lower() not in ('', '0', 'false')
-    timings = {}
-    t = time.monotonic()
-    lib = LoadLibrary()
-    timings['build'] = time.monotonic() - t
-    t = time.monotonic()
-    workdir = tempfile.mkdtemp(prefix='socrates_')
-    relations = {}
-    # Strings travel as dictionary ids: one dictionary of every string
-    # column of the inputs plus the literals of the rules.
-    string_columns = {}  # table -> [column]
-    for relation, table in self.inputs.items():
-      for c in self.Columns(sql_runner, table, types=True):
-        if c[1] == 'VARCHAR':
-          string_columns.setdefault(table, []).append(c[0])
-    dictionary = 'socrates_dict_' + self.name
-    if True:
-      parts = ['SELECT %s AS s FROM %s' % (c, t)
-               for t, cs in string_columns.items() for c in cs]
-      parts += ["SELECT '%s' AS s" % v.replace("'", "''") for v in sorted(self.strings)]
-      parts = parts or ["SELECT NULL::VARCHAR AS s"]
-      sql_runner(
-          "CREATE OR REPLACE TABLE %s AS SELECT row_number() OVER (ORDER BY s) "
-          "AS id, s FROM (SELECT DISTINCT s FROM (%s) WHERE s IS NOT NULL)" % (
-              dictionary, ' UNION ALL '.join(parts)), self.engine, is_final=False)
-      ids = {}
-      if self.strings:
-        unused, rows = self.Query(sql_runner, 'SELECT s, id FROM %s' % dictionary)
-        ids = {str(r[0]): int(r[1]) for r in rows}
-      def Encode(node):
-        if isinstance(node, dict):
-          if 'str' in node:
-            return {'const': ids[node['str']]}
-          return {k: Encode(v) for k, v in node.items()}
-        if isinstance(node, list):
-          return [Encode(v) for v in node]
-        return node
-      self.rules = Encode(self.rules)
-    # Strings inside composite values are interned by the engine: it
-    # receives the dictionary and reports the strings it added.
-    dictionary_spec = None
-    if dictionary:
-      dictionary_spec = {'file': os.path.join(workdir, 'dict.csv'),
-                         'out': os.path.join(workdir, 'dict_out.csv')}
-      sql_runner("COPY (SELECT id, s FROM %s) TO '%s' (HEADER false)" % (
-          dictionary, dictionary_spec['file']), self.engine, is_final=False)
-    # Inputs: exported as headerless CSV in the column order the rules use.
-    for relation, table in self.inputs.items():
-      columns = self.Columns(sql_runner, table)
-      has_value = any(a['has_value'] for r in self.rules for a in r['atoms']
-                      if a['rel'] == relation)
-      wanted = ['col%d' % f if isinstance(f, int) else f
-                for f in self.input_fields.get(relation, [])]
-      width = len(wanted)
-      if has_value:
-        wanted.append('logica_value')
-      missing = [c for c in wanted if c not in columns]
-      if missing:
-        Error('Table %s of %s lacks columns %s.' % (table, relation, missing),
-              relation)
-      strings = set(string_columns.get(table, []))
-      fields = list(self.input_fields.get(relation, []))
-      if has_value:
-        fields.append('logica_value')
-      types = [self.FieldType(relation, f) for f in fields]
-      select = ', '.join(
-          '(SELECT id FROM %s d WHERE d.s = t.%s)' % (dictionary, c)
-          if c in strings else
-          'to_json(t.%s)' % c if IsComposite(t) else 't.%s' % c
-          for c, t in zip(wanted, types))
-      path = os.path.join(workdir, relation + '.csv')
-      sql_runner("COPY (SELECT %s FROM %s t) TO '%s' (HEADER false)" % (
-          select, table, path), self.engine, is_final=False)
-      relations[relation] = {'kind': 'input', 'arity': width,
-                             'value': has_value, 'file': path,
-                             'types': types}
-    for relation, (path, width) in self.file_inputs.items():
-      used = max([a['width'] for r in self.rules for a in r['atoms']
-                  if a['rel'] == relation] + [0])
-      if width is None:
-        width = used
-      if used > width or any(a['has_value'] for r in self.rules
-                             for a in r['atoms'] if a['rel'] == relation):
-        Error('%s reads more columns than its file has.' % relation, relation)
-      relations[relation] = {'kind': 'input', 'arity': width,
-                             'value': False, 'file': path}
-    for member in self.members:
-      types = [self.FieldType(member.diamond_name, f) for f in member.fields]
-      types += [self.FieldType(member.diamond_name, f) if i == 0 else 'any'
-                for f, i in member.value_columns]
-      relations[member.name] = {
-          'kind': 'state', 'arity': member.arity, 'value': member.has_value,
-          'aggs': member.aggs if member.has_value else [],
-          'hidden': member.hidden, 'types': types,
-          'stop': member.stop, 'internal': member.internal,
-          'out': os.path.join(workdir, member.name + '.out')}
-    timings['export'] = time.monotonic() - t
-    t = time.monotonic()
+  def Data(self):
+    """The plan as plain data, all a run needs (socrates/socratic_run.py)."""
     threads = self.program.annotations.annotations.get('@Engine', {}).get(
         self.engine, {}).get('threads') or os.cpu_count()
     # The SQL path evaluates a finite recursion N times and then once
@@ -896,95 +757,47 @@ class SocraticPlan(object):
     max_rounds = self.repetitions
     if max_rounds < 1000000000:
       max_rounds += 1
-    spec = {'threads': int(threads), 'max_rounds': max_rounds,
-            'dictionary': dictionary_spec,
-            'epsilon': self.epsilon, 'order': [m.name for m in self.members],
-            'relations': relations, 'rules': self.rules}
-    if os.environ.get('SOCRATES_SPEC_DUMP'):
-      with open(os.environ['SOCRATES_SPEC_DUMP'], 'w') as f:
-        json.dump(spec, f, indent=1)
-    if progress:
-      progress('native')
-    spec_path = os.path.join(workdir, 'spec.json')
-    with open(spec_path, 'w') as f:
-      json.dump(spec, f)
-    # The engine's trace streams through; otherwise its complaints are
-    # collected for the error message.
-    tracing = bool(os.environ.get('SOCRATES_TRACE') or os.environ.get('SOCRATES_EXPLAIN'))
-    engine = subprocess.Popen([lib, spec_path], stdout=subprocess.PIPE,
-                              stderr=None if tracing else subprocess.PIPE,
-                              text=True)
-    # The engine reports every pass on a line of its own; the stats come
-    # last. The display is throttled upstream.
-    stats = None
+    field_types = {}
+    string_fields = {}
+    def Note(relation, fields):
+      for f in fields:
+        field_types.setdefault(relation, {})[str(f)] = self.FieldType(
+            relation, f)
+        if self.IsStringColumn(relation, f):
+          string_fields.setdefault(relation, []).append(str(f))
+    members = []
+    for m in self.members:
+      fields = list(m.fields) + [f for f, i in m.value_columns]
+      Note(m.diamond_name, fields)
+      types = [self.FieldType(m.diamond_name, f) for f in m.fields]
+      types += [self.FieldType(m.diamond_name, f) if i == 0 else 'any'
+                for f, i in m.value_columns]
+      members.append({
+          'name': m.name, 'table': m.table, 'diamond_name': m.diamond_name,
+          'fields': list(m.fields),
+          'value_columns': [list(v) for v in m.value_columns],
+          'arity': m.arity, 'has_value': m.has_value, 'aggs': m.aggs,
+          'hidden': m.hidden, 'types': types, 'stop': m.stop,
+          'internal': m.internal})
+    for relation in self.inputs:
+      Note(relation,
+           list(self.input_fields.get(relation, [])) + ['logica_value'])
+    return {'name': self.name, 'engine': self.engine, 'abstract': self.abstract,
+            'inputs': dict(self.inputs),
+            'input_fields': dict(self.input_fields),
+            'file_inputs': {k: list(v) for k, v in self.file_inputs.items()},
+            'strings': sorted(self.strings), 'rules': self.rules,
+            'members': members, 'field_types': field_types,
+            'string_fields': string_fields, 'epsilon': self.epsilon,
+            'threads': int(threads), 'max_rounds': max_rounds}
+
+  def Run(self, sql_runner, progress=None):
+    plan = socratic_run.DataPlan(self.Data())
     try:
-      for line in engine.stdout:
-        if line.startswith('pass '):
-          if progress:
-            progress(int(line.split()[1]))
-        elif line.startswith('{'):
-          stats = json.loads(line)
-      errors = '' if tracing else engine.stderr.read()
-    finally:
-      if engine.poll() is None:  # interrupted: the engine goes too
-        engine.kill()
-        engine.wait()
-    if engine.wait() != 0 or stats is None:
-      sys.stderr.write(errors)
-      message = [l for l in errors.strip().split('\n') if l.strip()]
-      Error('Socrates engine failed on %s: %s' % (
-          self.name, message[-1] if message else 'no message'), self.name)
-    timings['engine'] = time.monotonic() - t
-    t = time.monotonic()
-    if dictionary_spec and os.path.getsize(dictionary_spec['out']) > 0:
-      sql_runner("INSERT INTO %s SELECT id, s FROM read_csv('%s', header=false, "
-                 "columns={'id': 'BIGINT', 's': 'VARCHAR'})" % (
-                     dictionary, dictionary_spec['out']),
-                 self.engine, is_final=False)
-    for member in self.members:
-      if member.internal:
-        continue
-      fields = list(member.fields) + [f for f, i in member.value_columns if i == 0]
-      columns = ['col%d' % f if isinstance(f, int) else f for f in fields]
-      # Whole numbers come back as integers, like the SQL path's;
-      # composite values as their DuckDB types.
-      integral = stats.get(member.name + '_integral') or [False] * len(fields)
-      types = [DuckType(self.FieldType(member.diamond_name, f), whole)
-               if IsComposite(self.FieldType(member.diamond_name, f))
-               else ('BIGINT' if whole else 'DOUBLE')
-               for f, whole in zip(fields, integral)]
-      decoded = []
-      for c, f in zip(columns, fields):
-        if dictionary and self.IsStringColumn(member.diamond_name, f):
-          decoded.append('(SELECT s FROM %s d WHERE d.id = r.%s) AS %s' % (dictionary, c, c))
-        else:
-          decoded.append('r.%s' % c)
-      if os.path.getsize(relations[member.name]['out']) == 0:
-        # An empty predicate: DuckDB cannot sniff an empty file.
-        sql_runner(
-            "CREATE OR REPLACE TABLE %s AS SELECT %s FROM (SELECT %s WHERE false) r" % (
-                member.table, ', '.join(decoded),
-                ', '.join("CAST(NULL AS %s) AS %s" % (t, c) for c, t in zip(columns, types))),
-            self.engine, is_final=False)
-      else:
-        sql_runner(
-            "CREATE OR REPLACE TABLE %s AS SELECT %s FROM read_csv('%s', "
-            "header=false, columns={%s}) r" % (
-                member.table, ', '.join(decoded), relations[member.name]['out'],
-                ', '.join("'%s': '%s'" % (c, t) for c, t in zip(columns, types))),
-            self.engine, is_final=False)
-      self.written_tables[member.name] = member.table
-    if os.environ.get('SOCRATES_KEEP'):
-      sys.stderr.write('socrates: files kept in %s\n' % workdir)
-    else:
-      for f in os.listdir(workdir):
-        os.remove(os.path.join(workdir, f))
-      os.rmdir(workdir)
-    timings['import'] = time.monotonic() - t
-    if verbose:
-      sys.stderr.write('socrates %s: %s stages %s\n' % (
-          self.name, json.dumps(stats),
-          json.dumps({k: round(v, 3) for k, v in timings.items()})))
+      stats = plan.Run(sql_runner, progress=progress)
+    except socratic_run.SocratesRunError as e:
+      Error(str(e), e.context)
+    self.written_tables = plan.written_tables
     return stats
 
   def __repr__(self):

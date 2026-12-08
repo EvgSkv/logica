@@ -182,14 +182,18 @@ def DirectedGraphFromList(edges, options=None, node_colors=None):
   DisplayGraph(nodes_json, edges_json, options=options)
 
 def DirectedGraph(p, source='col0', target='col1', options=None,
-                  node_colors=None, edge_color_column=None, edge_width_column=None):
+                  node_colors=None, edge_color_column=None, edge_width_column=None,
+                  extra_edges_columns=None):
   edges = []
+  extra_edges_columns = extra_edges_columns or []
   for _, row in p.iterrows():
     edge = {'from': str(row[source]), 'to': str(row[target])}
     if edge_color_column:
       edge['color'] = {'color': row[edge_color_column]}
     if edge_width_column:
       edge['width'] = float(row[edge_width_column])
+    for c in extra_edges_columns:
+      edge[c] = row[c]
     edge['arrows'] = 'to'
     edges.append(edge)
   GraphFromListOfEdgeDicts(edges, node_colors, options=options)

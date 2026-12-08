@@ -563,8 +563,8 @@ def RenamePredicate(table_to_export_map, dependency_edges,
   return new_table_to_export_map, new_dependency_edges, new_data_dependency_edges
 
 
-def ExecuteLogicaProgram(logica_executions, sql_runner, sql_engine,
-                         display_mode='colab', observer=None):
+def BuildConcertina(logica_executions, sql_engine):
+  """The concertina of compiled programs as data."""
   def ConcertinaConfig(table_to_export_map, dependency_edges,
                        data_dependency_edges, final_predicates):
     depends_on = {}
@@ -629,13 +629,31 @@ def ExecuteLogicaProgram(logica_executions, sql_runner, sql_engine,
                             dependency_edges,
                             data_dependency_edges,
                             final_predicates)
- 
+  preambles = set(e.preamble for e in logica_executions)
+  return config, preambles, iterations, final_predicates
+
+
+def ExecuteLogicaProgram(logica_executions, sql_runner, sql_engine,
+                         display_mode='colab', observer=None):
+  config, preambles, iterations, final_predicates = BuildConcertina(
+      logica_executions, sql_engine)
+  return ExecuteConcertina(config, preambles, iterations, final_predicates,
+                           sql_runner, sql_engine, display_mode, observer)
+
+
+def ExecuteConcertina(config, preambles, iterations, final_predicates,
+                      sql_runner, sql_engine, display_mode='colab',
+                      observer=None):
+  """Runs a concertina given as data.
+
+  Its stages, the preambles, the iterations (a socratic one carries a plan
+  object with Run()), and the final predicates. ExecuteLogicaProgram builds
+  these from compiled programs; a saved plan (logica.py compile) stores them."""
   engine = ConcertinaQueryEngine(
       final_predicates=final_predicates, sql_runner=sql_runner,
       print_running_predicate=(display_mode == 'colab'),
       observer=observer)
 
-  preambles = set(e.preamble for e in logica_executions)
   # Due to change of types from predicate to predicate preables are not
   # consistent. However we expect preambles to be idempotent.
   # So we simply run all of them.

@@ -29,6 +29,6 @@ N(i + 1) = n + 1 :- n = N(i), n < 7;
 PN() = N();
 
 @Recursive(N, mode: "socratic", stop: Stop);
-Stop() :- Max{N()} == Max{PN()};
+Stop() distinct :- Max{N()} == Max{PN()};
 
 Test := N();

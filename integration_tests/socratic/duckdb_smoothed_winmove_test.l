@@ -26,7 +26,7 @@ N() += N();
 N() += 1;
 
 @Recursive(Win, 101, mode: "socratic", satellites: [SmoothedWin, N]);
-Win(x) :- Move(x, y), ~Win(y);
+Win(x) distinct :- Move(x, y), ~Win(y);
 
 SmoothedWin(x) += SmoothedWin(x) * (N() - 1) / N();
 SmoothedWin(x) += ToFloat64(!~ Win(x)) / N() :- Node(x);

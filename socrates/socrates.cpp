@@ -513,7 +513,7 @@ struct State {
 
   int DeltaWidth() const { return arity + 2 * nv; }
 
-  void Init(i64 domain_lo, i64 domain_hi, int nthreads, Tier t, bool computed_keys) {
+  void Init(i64 domain_lo, i64 domain_hi, int nthreads, Tier t, bool computed_keys, bool keys_integral = false) {
     threads = nthreads;
     if (exists) { nv = 1; aggs.assign(1, ASSIGN); }
     slots.nv = nv;
@@ -536,12 +536,19 @@ struct State {
       // The bitmap only takes offers; a recomputed set needs slots it can clear.
       dense2 = true; lo = domain_lo; n2 = span;
       bits2.assign((size_t)((span * span + 63) / 64), 0);
-    } else if (arity == 2 && domain_lo >= -(1LL << 31) && domain_hi < (1LL << 31)) {
+    } else if (arity == 2 && (span > 0 || keys_integral) && domain_lo >= -(1LL << 31) && domain_hi < (1LL << 31)) {
+      // Packed keys are two int32s: keys from the inputs' domain, or
+      // computed ones the rules show to be whole numbers (a functional
+      // predicate's value column is a key; SlotOf checks every key fits).
       packed = true; pmap.Init(1 << 16); slots.Resize(1 << 16);
     }
   }
 
   static uint64_t PackKey(const num* row) { return ((uint64_t)(uint32_t)(i64)row[0] << 32) | (uint32_t)(i64)row[1]; }
+  static bool Packable(const num* row) {
+    for (int c = 0; c < 2; c++) { num x = row[c]; i64 i = (i64)x; if ((num)i != x || i < -(1LL << 31) || i >= (1LL << 31)) return false; }
+    return true;
+  }
 
   // Slot of a key, creating it (not alive) when absent; ~0 when the packed
   // probe limit is hit (the row is spilled). The generic path is only
@@ -551,7 +558,7 @@ struct State {
   }
   size_t SlotOf(const num* row) {
     if (dense) { i64 k = (i64)row[0] - lo; if (k < 0 || k >= (i64)slots.alive.size()) Fail("key outside domain in " + name); return (size_t)k; }
-    if (packed) return pmap.Insert(PackKey(row)).first;
+    if (packed) { if (!Packable(row)) Fail("a key of " + name + " is not a pair of whole 32-bit numbers (packed storage)"); return pmap.Insert(PackKey(row)).first; }
     std::vector<num> key(row, row + arity);
     auto it = table.find(key);
     if (it != table.end()) return it->second;
@@ -562,7 +569,7 @@ struct State {
   }
   size_t FindSlot(const num* row) const {
     if (dense) { i64 k = (i64)row[0] - lo; return (k < 0 || k >= (i64)slots.alive.size()) ? ~size_t(0) : (size_t)k; }
-    if (packed) { size_t i = pmap.Find(PackKey(row)); return pmap.keys[i] == PackedMap::EMPTY ? ~size_t(0) : i; }
+    if (packed) { if (!Packable(row)) return ~size_t(0); size_t i = pmap.Find(PackKey(row)); return pmap.keys[i] == PackedMap::EMPTY ? ~size_t(0) : i; }
     auto it = table.find(std::vector<num>(row, row + arity));
     return it == table.end() ? ~size_t(0) : it->second;
   }
@@ -1430,7 +1437,7 @@ struct Engine {
     std::vector<Level> levels(natoms);
     for (int pos = 1; pos < natoms; pos++) {
       const Atom& atom = rule.atoms[p.order[pos]];
-      if (atom.recursive || atom.left || atom.unnest || !p.idx[pos] || !p.idx[pos]->csr) return false;
+      if (atom.left || atom.unnest || !p.idx[pos] || !p.idx[pos]->csr) return false;
       if (!p.const_cols[pos].empty() || p.bound_cols[pos].size() != 1) return false;
       int pcol = p.bound_cols[pos][0];
       auto src = where[atom.args[pcol].var];
@@ -1464,9 +1471,12 @@ struct Engine {
     const Rows& D = *p.src[0];
     int w0 = D.width;
     size_t n0 = D.size();
+    // A small delta (a chain: one key a pass) is served by one thread; a
+    // parallel region costs more than it does in thread wake-ups.
+    int nthreads = n0 < 1024 ? 1 : threads;
     for (size_t c0 = 0; c0 < n0; c0 += CHUNK) {
       size_t c1 = std::min(n0, c0 + CHUNK);
-#pragma omp parallel num_threads(threads)
+#pragma omp parallel num_threads(nthreads)
       {
         Rows& O = out[omp_get_thread_num()];
         num hrow[8];
@@ -1564,8 +1574,8 @@ struct Engine {
         dvars.push_back(e.kind == Expr::VAR ? e.var : -1);
       }
     }
-    size_t n0 = p.idx[0] ? 1 : p.src[0]->size();
-    int nthreads = (head.dense || head.dense2 || head.packed) && !p.makes_values ? threads : 1;
+    size_t n0 = p.idx[0] || rule.atoms[p.order[0]].unnest ? 1 : p.src[0]->size();
+    int nthreads = (head.dense || head.dense2 || head.packed) && !p.makes_values && n0 >= 1024 ? threads : 1;
     for (size_t c0 = 0; c0 < n0; c0 += CHUNK) {
       size_t c1 = std::min(n0, c0 + CHUNK);
 #pragma omp parallel num_threads(nthreads)
@@ -1617,9 +1627,9 @@ struct Engine {
     }
     int darity = 0, dnv = 0;
     if (delta_at >= 0 && rule.atoms[delta_at].recursive) { const State& D = states.at(rule.atoms[delta_at].rel); darity = D.arity; dnv = D.nv; }
-    size_t n0 = p.idx[0] ? 1 : p.src[0]->size();
+    size_t n0 = p.idx[0] || rule.atoms[p.order[0]].unnest ? 1 : p.src[0]->size();
     uint64_t rule_id = (uint64_t)(&rule - &rules[0]);
-#pragma omp parallel num_threads(threads)
+#pragma omp parallel num_threads(n0 < 1024 ? 1 : threads)
     {
       std::vector<num> bind(rule.nvars, 0), krow(rule.keys.size());
       auto identity = [&]() {
@@ -1710,7 +1720,7 @@ struct Engine {
     for (auto& rule : rules) {
       if (rule.head != S.name) continue;
       Plan p = MakePlan(rule, -1, {});
-      size_t n0 = rule.atoms.empty() ? 0 : p.idx[0] ? 1 : p.src[0]->size();
+      size_t n0 = rule.atoms.empty() ? 0 : p.idx[0] || rule.atoms[p.order[0]].unnest ? 1 : p.src[0]->size();
       // The first atom's rows are split between threads in blocks; a rule
       // with few first rows and a wide fan-out (SG: 10K edges, 100M bodies)
       // still needs every thread, so blocks are small when rows are few.
@@ -1939,7 +1949,7 @@ struct Engine {
       head.MarkDirty(krow.data());
       return;
     }
-    size_t n0 = p.idx[0] ? 1 : p.src[0]->size();
+    size_t n0 = p.idx[0] || rule.atoms[p.order[0]].unnest ? 1 : p.src[0]->size();
 #pragma omp parallel num_threads(p.makes_values ? 1 : threads)
     {
       std::vector<num> bind(rule.nvars, 0);
@@ -3024,7 +3034,66 @@ struct Engine {
     }
     std::set<std::string> computed_keys;
     for (auto& kv : unsafe) for (bool b : kv.second) if (b) computed_keys.insert(kv.first);
-    for (auto& kv : states) kv.second.Init(domain_lo, domain_hi, threads, kv.second.tier, computed_keys.count(kv.first) > 0);
+    // Which columns hold whole numbers: a fixpoint over the rules, from
+    // the inputs (measured), whole constants, and the operations that
+    // keep whole numbers whole. A state whose keys are whole can be packed
+    // even when they are computed.
+    std::map<std::pair<std::string, int>, bool> input_whole;
+    auto InputWhole = [&](const std::string& rel, int c) -> bool {
+      auto key = std::make_pair(rel, c);
+      auto it = input_whole.find(key);
+      if (it != input_whole.end()) return it->second;
+      bool whole = true;
+      auto ri = inputs.find(rel);
+      if (ri != inputs.end()) {
+        const Rows& R = ri->second;
+        size_t n = R.size();
+        if (c < R.width) {
+#pragma omp parallel for num_threads(threads) reduction(&&: whole)
+          for (size_t r = 0; r < n; r++) { num x = R.row(r)[c]; whole = whole && (std::isnan(x) || x == (num)(i64)x); }
+        }
+      }
+      input_whole[key] = whole;
+      return whole;
+    };
+    std::map<std::string, std::vector<bool>> whole_cols;  // state -> per column (keys, then values)
+    for (auto& kv : states) whole_cols[kv.first].assign(kv.second.arity + kv.second.nv, true);
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (auto& rule : rules) {
+        std::vector<bool>& head = whole_cols[rule.head];
+        // Where each variable is bound, and whether that source is whole.
+        std::vector<int> var_whole(rule.nvars, -1);  // -1 unknown, 0 no, 1 yes
+        for (auto& atom : rule.atoms) {
+          if (atom.unnest) { if (atom.args[1].kind == Expr::VAR && var_whole[atom.args[1].var] < 0) var_whole[atom.args[1].var] = 0; continue; }
+          int arity = atom.recursive ? states.at(atom.rel).arity : (int)atom.args.size() - (atom.has_value ? 1 : 0);
+          for (size_t c = 0; c < atom.args.size(); c++) {
+            if (atom.args[c].kind != Expr::VAR || var_whole[atom.args[c].var] >= 0) continue;
+            bool w;
+            if (atom.recursive) { const std::vector<bool>& cols = whole_cols[atom.rel]; w = c < cols.size() ? cols[c] : false; }
+            else w = (int)c < arity ? InputWhole(atom.rel, (int)c) : false;
+            var_whole[atom.args[c].var] = w ? 1 : 0;
+          }
+        }
+        std::function<bool(const Expr&)> Whole = [&](const Expr& e) -> bool {
+          if (e.kind == Expr::CONST) return std::isnan(e.value) || e.value == (num)(i64)e.value;
+          if (e.kind == Expr::VAR) return var_whole[e.var] == 1;
+          if (CreatesValues(e)) return true;  // a composite value is an id in the arena
+          static const std::set<std::string> keep = {"+", "-", "*", "%", "Floor", "Ceil", "Round", "ToInt64", "Abs", "Greatest", "Least", "Coalesce"};
+          if (!keep.count(e.op)) return false;
+          for (auto& a : e.args) if (!Whole(a)) return false;
+          return true;
+        };
+        for (size_t k = 0; k < rule.keys.size() && k < head.size(); k++) if (head[k] && !Whole(rule.keys[k])) { head[k] = false; changed = true; }
+        const State& H = states.at(rule.head);
+        for (size_t c = 0; c < rule.values.size() && H.arity + c < head.size(); c++) if (head[H.arity + c] && !Whole(rule.values[c])) { head[H.arity + c] = false; changed = true; }
+      }
+    }
+    for (auto& kv : states) {
+      bool keys_integral = true;
+      for (int c = 0; c < kv.second.arity; c++) keys_integral = keys_integral && whole_cols[kv.first][c];
+      kv.second.Init(domain_lo, domain_hi, threads, kv.second.tier, computed_keys.count(kv.first) > 0, keys_integral);
+    }
     if (trace) for (auto& kv : states) { State& S = kv.second; fprintf(stderr, "state %s: %s, tier %d, nv %d%s\n", S.name.c_str(), S.dense ? "dense" : S.dense2 ? "dense2" : S.packed ? "packed" : "generic", (int)S.tier, S.nv, S.exists ? ", exists" : ""); }
     // States read in full each round: by a non-linear rule, or by the
     // recomputation of a black-box head.
@@ -3308,7 +3377,14 @@ static void OnCrash(int sig) {
   _exit(2);
 }
 
+// Passes are reported to the compiler through a pipe; a chain of 100K
+// one-key passes must not spend its time there, so at most twenty
+// reports a second go out (the reader shows the latest one anyway).
 static void ReportPass(int pass, long long changed) {
+  static double last = 0;
+  double now = Now();
+  if (now - last < 0.05) return;
+  last = now;
   printf("pass %d %lld\n", pass, changed);
   fflush(stdout);
 }

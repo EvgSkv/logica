@@ -138,6 +138,10 @@ def main(argv):
     print('    print: prints the StandardSQL query for the predicate.')
     print('    run: runs the predicate, prints the result.')
     print('    run_to_csv: runs the predicate, prints the result as csv.')
+    print('    compile: compiles the predicate into a plan file (JSON), '
+          'to be executed without the compiler.')
+    print('    execute: runs a compiled plan file, prints the result; '
+          'usage: logica <plan.json> execute')
     print('    run_raw_sql: runs the StandardSQL query of the predicate '
           'as-is.')
     print('    run_raw_sql_to_csv: runs the StandardSQL query of the '
@@ -151,6 +155,7 @@ def main(argv):
     return 1
 
   if len(argv) == 3 and argv[2] in ['parse', 'infer_types', 'show_signatures',
+                                    'execute',
                                     'propositional_playground',
                                     'trancpy', 'trancpy_run',
                                     'build_extension',
@@ -171,6 +176,7 @@ def main(argv):
   command = argv[2]
 
   commands = ['parse', 'print', 'run', 'run_to_csv', 'run_raw_sql',
+              'compile', 'execute',
               'run_raw_sql_to_csv', 'run_in_terminal',
               'infer_types', 'show_signatures', 'build_schema',
               'propositional_playground', 'print_clingo', 'run_clingo',
@@ -217,6 +223,29 @@ def main(argv):
     run_in_terminal.Run(filename, predicates,
                         output_format='header_rows',
                         display_mode='silent')
+    return
+
+  if command == 'compile' or command == 'execute':
+    if __name__ == '__main__' and not __package__:
+      from tools import run_in_terminal
+    else:
+      from .tools import run_in_terminal
+    if command == 'execute':
+      print(run_in_terminal.Execute(filename), flush=True)
+      return
+    if len(argv) < 5:
+      print('Usage: logica <l file> compile <predicate name> <out.json>',
+            file=sys.stderr)
+      return 1
+    try:
+      parsed_rules = parse.ParseFile(open(filename).read(),
+                                     import_root=GetImportRoot())['rule']
+    except parse.ParsingException as parsing_exception:
+      parsing_exception.ShowMessage()
+      sys.exit(1)
+    run_in_terminal.Compile(filename, predicates, argv[4],
+                            user_flags=ReadUserFlags(parsed_rules, argv[5:]),
+                            rules=parsed_rules)
     return
 
   # Like run_in_terminal, but only the result is printed.

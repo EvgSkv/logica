@@ -22,6 +22,7 @@ import sys
 
 if not __package__ or '.' not in __package__:
   from common import concertina_lib
+  from tools import plan_exec
   from compiler import universe
   from parser_py import parse
   from common import psql_logica
@@ -33,6 +34,7 @@ if not __package__ or '.' not in __package__:
   from type_inference.research import infer
 else:
   from ..common import concertina_lib
+  from ..tools import plan_exec
   from ..compiler import universe
   from ..parser_py import parse
   from ..common import psql_logica
@@ -173,6 +175,57 @@ def Run(filename, predicate_name,
     return header, rows
   else:
     assert False, 'Unknown output format: %s' % output_format
+
+
+def Compile(filename, predicate_name, out, user_flags=None, rules=None,
+            import_root=None):
+  """Compiles the program once and saves its concertina as JSON.
+
+  The stages with their SQL, the iterations, a socratic plan as data.
+  Execute() runs the file without the compiler, so that a run costs what
+  the evaluation costs."""
+  if rules is None:
+    try:
+      rules = parse.ParseFile(open(filename).read(),
+                              import_root=import_root)['rule']
+    except parse.ParsingException as parsing_exception:
+      parsing_exception.ShowMessage()
+      sys.exit(1)
+  try:
+    program = universe.LogicaProgram(rules, user_flags=user_flags)
+    engine = program.annotations.Engine()
+    # This is needed to build the program execution.
+    unused_sql = program.FormattedPredicateSql(predicate_name)
+    config, preambles, iterations, final_predicates = (
+        concertina_lib.BuildConcertina([program.execution], engine))
+  except rule_translate.RuleCompileException as rule_compilation_exception:
+    rule_compilation_exception.ShowMessage()
+    sys.exit(1)
+  except functors.FunctorError as functor_exception:
+    functor_exception.ShowMessage()
+    sys.exit(1)
+  except infer.TypeErrorCaughtException as type_error_exception:
+    type_error_exception.ShowMessage()
+    sys.exit(1)
+  saved_iterations = {}
+  for name, iteration in iterations.items():
+    iteration = dict(iteration)
+    if iteration.get('plan') is not None:
+      iteration['plan'] = iteration['plan'].Data()
+    saved_iterations[name] = iteration
+  with open(out, 'w') as f:
+    json.dump({'engine': engine, 'predicate': predicate_name,
+               'config': config, 'preambles': sorted(preambles),
+               'iterations': saved_iterations,
+               'final_predicates': sorted(final_predicates)}, f)
+
+
+def Execute(path, output_format='artistic_table'):
+  """Runs a plan saved by Compile() and returns the result."""
+  header, rows = plan_exec.Exec(path)
+  if output_format == 'artistic_table':
+    return sqlite3_logica.ArtisticTable(header, rows)
+  return header, rows
 
 
 def RunMany(filename, predicate_names,
